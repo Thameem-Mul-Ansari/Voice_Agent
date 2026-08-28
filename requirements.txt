@@ -1,5 +1,45 @@
+# ---- Web framework ----
 fastapi
 uvicorn[standard]
+python-multipart
+
+# ---- Config / models ----
 python-dotenv
+pydantic
+pydantic-settings
+
+# ---- HTTP clients ----
+httpx
 requests
-azure-ai-voicelive[aiohttp]>=1.3.0b1
+websockets
+
+# ---- Database (Supabase + pgvector) ----
+supabase
+
+# ---- Azure OpenAI (chat + embeddings) ----
+openai
+
+# ---- Azure VoiceLive (gpt-realtime) ----
+azure-ai-voicelive
+azure-core
+
+# ---- Website scraping ----
+firecrawl-py
+
+# ---- Excel upload (scheduled campaigns) ----
+openpyxl
+pandas
+
+# ---- Scheduling (callbacks + campaigns) ----
+apscheduler
+
+# ---- Document parsing (KB uploads) ----
+pypdf
+
+# ---- Telephony (optional Twilio provider) ----
+twilio
+
+# ---- Utilities ----
+numpy
+tenacity
+phonenumbers
