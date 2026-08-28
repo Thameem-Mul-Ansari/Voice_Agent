@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 
@@ -23,6 +24,16 @@ log = logging.getLogger("voice_bridge")
 # resampling/transcoding is needed between Azure and the caller.
 PLAYAUDIO_CONTENT_TYPE = "audio/x-mulaw"
 PLAYAUDIO_SAMPLE_RATE = 8000
+
+
+def _b64_payload(delta) -> str:
+    """RESPONSE_AUDIO_DELTA.delta arrives as raw bytes from this SDK (it
+    auto-decodes the wire's base64 for you). Vobiz needs it re-encoded as a
+    base64 string. Defensive: pass str through unchanged in case a future
+    SDK version stops auto-decoding."""
+    if isinstance(delta, (bytes, bytearray)):
+        return base64.b64encode(delta).decode("ascii")
+    return delta
 
 
 def _compose_instructions(base: str, caller_phone: str | None, ctx: dict) -> str:
@@ -74,7 +85,7 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
         "callback_id": ctx.get("callback_id"),
         "campaign_row_id": ctx.get("campaign_row_id"),
         "checkpoint_seq": 0,
-        "stream_id": None,  # Vobiz streamId — required on every playAudio command
+        "stream_id": None,  # Vobiz streamId — required on every playAudio/clearAudio/checkpoint command
     }
     # Vobiz sends `start` (with streamId) right after the socket opens. We must
     # not send playAudio before we have it, so the greeting waits on this.
@@ -82,6 +93,14 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
     log.info("Media stream connected (%s, %s)", provider.name, meta["direction"])
 
     instructions = _compose_instructions(cfg["instructions"], meta["caller_phone"], ctx)
+
+    async def _send(payload: dict):
+        """Guard every outbound WS send — one malformed frame should never
+        take down the whole call."""
+        try:
+            await ws.send_text(json.dumps(payload))
+        except Exception as exc:
+            log.warning("Failed to send %s to Vobiz: %s", payload.get("event"), exc)
 
     async with voicelive_connect(
         endpoint=settings.azure_voicelive_endpoint,
@@ -124,29 +143,26 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
                 if t == ServerEventType.RESPONSE_AUDIO_DELTA:
                     if not meta["stream_id"]:
                         continue
-                    await ws.send_text(json.dumps({
+                    await _send({
                         "event": "playAudio",
                         "streamId": meta["stream_id"],
                         "media": {
                             "contentType": PLAYAUDIO_CONTENT_TYPE,
                             "sampleRate": PLAYAUDIO_SAMPLE_RATE,
-                            "payload": ev.delta,
+                            "payload": _b64_payload(ev.delta),
                         },
-                    }))
+                    })
 
                 elif t == ServerEventType.INPUT_AUDIO_BUFFER_SPEECH_STARTED:
                     # Caller started talking over the agent — stop the model
-                    # generating more audio, and stop whatever's already queued
-                    # for playback on Vobiz's side.
+                    # generating more audio, and clear whatever's already
+                    # queued for playback on Vobiz's side.
                     try:
                         await rt.response.cancel()
                     except Exception:
                         pass  # nothing in-flight to cancel — fine, ignore
                     if meta["stream_id"]:
-                        await ws.send_text(json.dumps({
-                            "event": "clearAudio",
-                            "streamId": meta["stream_id"],
-                        }))
+                        await _send({"event": "clearAudio", "streamId": meta["stream_id"]})
 
                 elif t == ServerEventType.RESPONSE_AUDIO_TRANSCRIPT_DONE:
                     transcript.append({"role": "assistant", "text": ev.transcript})
@@ -162,8 +178,7 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
                     })
                     if result.get("transfer"):
                         meta["transferred"] = True
-                        await ws.send_text(json.dumps(
-                            {"event": "transfer", "number": result.get("transfer_number")}))
+                        await _send({"event": "transfer", "number": result.get("transfer_number")})
                     await rt.conversation.item.create(item={
                         "type": "function_call_output", "call_id": ev.call_id,
                         "output": json.dumps(result)})
@@ -174,11 +189,11 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
                     # tell Vobiz so it can confirm once playback actually catches up.
                     if meta["stream_id"]:
                         meta["checkpoint_seq"] += 1
-                        await ws.send_text(json.dumps({
+                        await _send({
                             "event": "checkpoint",
                             "streamId": meta["stream_id"],
                             "name": f"response-{meta['checkpoint_seq']}",
-                        }))
+                        })
 
                 elif t == ServerEventType.ERROR:
                     log.error("VoiceLive error: %s", getattr(ev, "error", None))
