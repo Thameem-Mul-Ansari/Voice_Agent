@@ -1,10 +1,3 @@
-"""Media bridge: telephony mu-law 8k <-> Azure VoiceLive gpt-realtime.
-
-- Injects RETURNING-CALLER context (name + history) into the agent instructions.
-- Injects OUTBOUND campaign/callback talking-points.
-- Handles server-side tool calls, human transfer and call logging.
-Built on the same connect() pattern as the original server.py.
-"""
 import asyncio
 import json
 import logging
@@ -26,16 +19,19 @@ from app.services.call_context import get_context
 
 log = logging.getLogger("voice_bridge")
 
+# Vobiz playAudio format — matches OutputAudioFormat.G711_ULAW below, so no
+# resampling/transcoding is needed between Azure and the caller.
+PLAYAUDIO_CONTENT_TYPE = "audio/x-mulaw"
+PLAYAUDIO_SAMPLE_RATE = 8000
+
 
 def _compose_instructions(base: str, caller_phone: str | None, ctx: dict) -> str:
     parts = [base, ""]
-    # Returning-caller recognition (works for inbound; for outbound we already know them).
     if caller_phone:
         try:
             parts.append(build_caller_context(caller_phone))
         except Exception as exc:
             log.warning("caller context lookup failed: %s", exc)
-    # Outbound talking-points (campaign / callback / review call).
     if ctx.get("direction") == "outbound":
         who = ctx.get("name") or "the guest"
         reason = ctx.get("reason") or "a courtesy call"
@@ -77,7 +73,11 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
         "transferred": False,
         "callback_id": ctx.get("callback_id"),
         "campaign_row_id": ctx.get("campaign_row_id"),
+        "stream_id": None,  # Vobiz streamId — required on every playAudio command
     }
+    # Vobiz sends `start` (with streamId) right after the socket opens. We must
+    # not send playAudio before we have it, so the greeting waits on this.
+    stream_ready = asyncio.Event()
     log.info("Media stream connected (%s, %s)", provider.name, meta["direction"])
 
     instructions = _compose_instructions(cfg["instructions"], meta["caller_phone"], ctx)
@@ -88,7 +88,6 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
         model=cfg["model"],
     ) as rt:
         await rt.session.update(session=_build_session(cfg, instructions))
-        await rt.response.create()  # greeting
 
         async def telephony_to_azure():
             try:
@@ -104,18 +103,35 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
                         m = msg.get("start", {})
                         meta["from_number"] = meta["from_number"] or m.get("from") or msg.get("from")
                         meta["to_number"] = meta["to_number"] or m.get("to") or msg.get("to")
+                        meta["stream_id"] = m.get("streamId") or msg.get("streamId")
                         if not meta["caller_phone"]:
                             meta["caller_phone"] = meta["from_number"]
+                        stream_ready.set()
                     elif event in ("stop", "disconnected"):
                         break
             except WebSocketDisconnect:
                 pass
+            finally:
+                # Vobiz doesn't send an inbound `stop` on hangup — the socket
+                # just closes. Either way, don't leave the responder waiting.
+                stream_ready.set()
 
         async def azure_to_telephony():
+            await stream_ready.wait()
             async for ev in rt:
                 t = ev.type
                 if t == ServerEventType.RESPONSE_AUDIO_DELTA:
-                    await ws.send_text(json.dumps({"event": "media", "media": {"payload": ev.delta}}))
+                    if not meta["stream_id"]:
+                        continue  # no streamId yet/ever — nothing we can target
+                    await ws.send_text(json.dumps({
+                        "event": "playAudio",
+                        "streamId": meta["stream_id"],
+                        "media": {
+                            "contentType": PLAYAUDIO_CONTENT_TYPE,
+                            "sampleRate": PLAYAUDIO_SAMPLE_RATE,
+                            "payload": ev.delta,
+                        },
+                    }))
                 elif t == ServerEventType.RESPONSE_AUDIO_TRANSCRIPT_DONE:
                     transcript.append({"role": "assistant", "text": ev.transcript})
                 elif t == ServerEventType.CONVERSATION_ITEM_INPUT_AUDIO_TRANSCRIPTION_COMPLETED:
@@ -137,8 +153,12 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
                 elif t == ServerEventType.ERROR:
                     log.error("VoiceLive error: %s", getattr(ev, "error", None))
 
+        async def greet():
+            await stream_ready.wait()
+            await rt.response.create()
+
         try:
-            await asyncio.gather(telephony_to_azure(), azure_to_telephony())
+            await asyncio.gather(telephony_to_azure(), azure_to_telephony(), greet())
         finally:
             await _finalise(sb, meta, transcript)
 
@@ -154,7 +174,6 @@ async def _finalise(sb, meta, transcript):
             "outcome": "transferred" if meta["transferred"] else "info",
             "transferred": meta["transferred"],
         }).execute()
-        # Mark callback / campaign row as completed if this call fulfilled one.
         if meta.get("callback_id"):
             sb.table("callbacks").update({"status": "completed"}).eq("id", meta["callback_id"]).execute()
         if meta.get("campaign_row_id"):
