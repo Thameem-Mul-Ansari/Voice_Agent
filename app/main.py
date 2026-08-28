@@ -14,6 +14,13 @@ logging.basicConfig(level=logging.INFO,
 log = logging.getLogger("main")
 
 
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+logging.getLogger("apscheduler").setLevel(logging.WARNING)
+
+logging.getLogger("hpack").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Start the background dialer (callbacks + scheduled campaigns).
