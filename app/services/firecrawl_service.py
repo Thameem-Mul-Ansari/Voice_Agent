@@ -1,28 +1,42 @@
-"""Firecrawl website scraping -> markdown -> vector store."""
 import uuid
-from firecrawl import FirecrawlApp
+
+from firecrawl import Firecrawl
+from firecrawl.types import ScrapeOptions
+
 from app.config import settings
 from app.services.supabase_client import get_supabase
 from app.services.vector_store import ingest_document
 
 
-def _client() -> FirecrawlApp:
+def _client() -> Firecrawl:
     if not settings.firecrawl_api_key:
         raise RuntimeError("FIRECRAWL_API_KEY not configured")
-    return FirecrawlApp(api_key=settings.firecrawl_api_key)
+
+    return Firecrawl(api_key=settings.firecrawl_api_key)
 
 
 def crawl_and_ingest(url: str, limit: int = 25) -> dict:
     sb = get_supabase()
     app = _client()
+
     source_id = str(uuid.uuid4())
+
     sb.table("kb_sources").insert({
-        "id": source_id, "title": url, "source_type": "website",
-        "source_url": url, "status": "processing",
+        "id": source_id,
+        "title": url,
+        "source_type": "website",
+        "source_url": url,
+        "status": "processing",
     }).execute()
 
-    crawl = app.crawl_url(url, params={"limit": limit,
-                                       "scrapeOptions": {"formats": ["markdown"]}})
+    crawl = app.crawl(
+        url,
+        limit=limit,
+        scrape_options=ScrapeOptions(
+            formats=["markdown"]
+        ),
+    )
+    
     pages = crawl.get("data", []) if isinstance(crawl, dict) else getattr(crawl, "data", [])
 
     total = 0
