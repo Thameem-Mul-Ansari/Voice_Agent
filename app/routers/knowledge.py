@@ -1,7 +1,7 @@
 """Knowledge base: crawl site, add link, upload docs, list & delete sources."""
 import uuid
 from io import BytesIO
-from fastapi import APIRouter, UploadFile, File, Form
+from fastapi import APIRouter, UploadFile, File, Form, BackgroundTasks
 from pypdf import PdfReader
 
 from app.services.supabase_client import get_supabase
@@ -17,18 +17,38 @@ async def list_sources():
     return sb.table("kb_sources").select("*").order("created_at", desc=True).execute().data
 
 
+def _start_crawl(url: str, limit: int, background_tasks: BackgroundTasks) -> dict:
+    """Insert the placeholder row immediately and hand the slow, blocking
+    Firecrawl crawl off to a background thread. The request returns in
+    milliseconds so the dashboard's polling GETs (and any live call's
+    media-stream websocket) never sit behind a multi-minute crawl again."""
+    sb = get_supabase()
+    source_id = str(uuid.uuid4())
+    sb.table("kb_sources").insert({
+        "id": source_id, "title": url, "source_type": "website",
+        "source_url": url, "status": "processing",
+        "page_count": 0, "chunk_count": 0,
+    }).execute()
+    background_tasks.add_task(crawl_and_ingest, url, limit, source_id)
+    return {"source_id": source_id, "status": "processing"}
+
+
 @router.post("/crawl")
-async def crawl(payload: dict):
-    return crawl_and_ingest(payload["url"], int(payload.get("limit", 25)))
+async def crawl(payload: dict, background_tasks: BackgroundTasks):
+    return _start_crawl(payload["url"], int(payload.get("limit", 25)), background_tasks)
 
 
 @router.post("/link")
-async def add_link(payload: dict):
-    return crawl_and_ingest(payload["url"], limit=1)
+async def add_link(payload: dict, background_tasks: BackgroundTasks):
+    return _start_crawl(payload["url"], 1, background_tasks)
 
 
 @router.post("/upload")
-async def upload_doc(file: UploadFile = File(...), title: str = Form(None)):
+async def upload_doc(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    title: str = Form(None),
+):
     sb = get_supabase()
     raw = await file.read()
     if file.filename.lower().endswith(".pdf"):
@@ -48,9 +68,15 @@ async def upload_doc(file: UploadFile = File(...), title: str = Form(None)):
         "id": source_id, "title": title or file.filename,
         "source_type": "document", "source_url": path, "status": "processing",
     }).execute()
-    n = ingest_document(source_id, title or file.filename, text, "document", path)
-    sb.table("kb_sources").update({"status": "ready", "chunk_count": n}).eq("id", source_id).execute()
-    return {"source_id": source_id, "chunks": n}
+
+    def _ingest():
+        n = ingest_document(source_id, title or file.filename, text, "document", path)
+        sb.table("kb_sources").update(
+            {"status": "ready", "chunk_count": n}
+        ).eq("id", source_id).execute()
+
+    background_tasks.add_task(_ingest)
+    return {"source_id": source_id, "status": "processing"}
 
 
 @router.delete("/{source_id}")
