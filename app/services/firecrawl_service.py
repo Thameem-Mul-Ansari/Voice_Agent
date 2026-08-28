@@ -80,22 +80,16 @@ def _ingest_pages(source_id: str, pages: list) -> int:
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
-def crawl_and_ingest(url: str, limit: int = DEFAULT_MAX_PAGES) -> dict:
-    """
-    Crawl the ENTIRE website at `url` and ingest every page into the KB.
-
-    `limit` is the maximum number of pages to fetch (safety cap).
-    Returns {source_id, pages, chunks, status}.
-    """
+def crawl_and_ingest(url: str, limit: int = DEFAULT_MAX_PAGES, source_id: str | None = None) -> dict:
     sb = get_supabase()
     app = _client()
-    source_id = str(uuid.uuid4())
-
-    sb.table("kb_sources").insert({
-        "id": source_id, "title": url, "source_type": "website",
-        "source_url": url, "status": "processing",
-        "page_count": 0, "chunk_count": 0,
-    }).execute()
+    if source_id is None:
+        source_id = str(uuid.uuid4())
+        sb.table("kb_sources").insert({
+            "id": source_id, "title": url, "source_type": "website",
+            "source_url": url, "status": "processing",
+            "page_count": 0, "chunk_count": 0,
+        }).execute()
 
     total_pages = 0
     total_chunks = 0
