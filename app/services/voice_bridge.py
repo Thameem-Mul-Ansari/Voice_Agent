@@ -73,6 +73,7 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
         "transferred": False,
         "callback_id": ctx.get("callback_id"),
         "campaign_row_id": ctx.get("campaign_row_id"),
+        "checkpoint_seq": 0,
         "stream_id": None,  # Vobiz streamId — required on every playAudio command
     }
     # Vobiz sends `start` (with streamId) right after the socket opens. We must
@@ -122,7 +123,7 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
                 t = ev.type
                 if t == ServerEventType.RESPONSE_AUDIO_DELTA:
                     if not meta["stream_id"]:
-                        continue  # no streamId yet/ever — nothing we can target
+                        continue
                     await ws.send_text(json.dumps({
                         "event": "playAudio",
                         "streamId": meta["stream_id"],
@@ -132,10 +133,27 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
                             "payload": ev.delta,
                         },
                     }))
+
+                elif t == ServerEventType.INPUT_AUDIO_BUFFER_SPEECH_STARTED:
+                    # Caller started talking over the agent — stop the model
+                    # generating more audio, and stop whatever's already queued
+                    # for playback on Vobiz's side.
+                    try:
+                        await rt.response.cancel()
+                    except Exception:
+                        pass  # nothing in-flight to cancel — fine, ignore
+                    if meta["stream_id"]:
+                        await ws.send_text(json.dumps({
+                            "event": "clearAudio",
+                            "streamId": meta["stream_id"],
+                        }))
+
                 elif t == ServerEventType.RESPONSE_AUDIO_TRANSCRIPT_DONE:
                     transcript.append({"role": "assistant", "text": ev.transcript})
+
                 elif t == ServerEventType.CONVERSATION_ITEM_INPUT_AUDIO_TRANSCRIPTION_COMPLETED:
                     transcript.append({"role": "user", "text": ev.transcript})
+
                 elif t == ServerEventType.RESPONSE_FUNCTION_CALL_ARGUMENTS_DONE:
                     args = json.loads(ev.arguments or "{}")
                     result = await execute_tool(ev.name, args, ctx={
@@ -150,6 +168,18 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
                         "type": "function_call_output", "call_id": ev.call_id,
                         "output": json.dumps(result)})
                     await rt.response.create()
+
+                elif t == ServerEventType.RESPONSE_DONE:
+                    # This utterance's audio has fully finished generating —
+                    # tell Vobiz so it can confirm once playback actually catches up.
+                    if meta["stream_id"]:
+                        meta["checkpoint_seq"] += 1
+                        await ws.send_text(json.dumps({
+                            "event": "checkpoint",
+                            "streamId": meta["stream_id"],
+                            "name": f"response-{meta['checkpoint_seq']}",
+                        }))
+
                 elif t == ServerEventType.ERROR:
                     log.error("VoiceLive error: %s", getattr(ev, "error", None))
 
