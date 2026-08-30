@@ -59,7 +59,16 @@ def _build_session(cfg: dict, instructions: str) -> RequestSession:
         modalities=[Modality.TEXT, Modality.AUDIO],
         instructions=instructions,
         voice=AzureStandardVoice(name=cfg["voice"], type=cfg.get("voice_type", "azure-standard")),
-        input_audio_format=InputAudioFormat.G711_ULAW,
+        # Vobiz's <Stream> doesn't set a contentType attribute, so it defaults
+        # to raw L16 (PCM16) @ 8kHz for INBOUND audio — confirmed directly from
+        # a live call's `start` event: {"mediaFormat": {"encoding":
+        # "audio/x-l16", "sampleRate": 8000}}. This must match what we tell
+        # Azure to expect, or Azure decodes PCM samples as if they were
+        # compressed mu-law and effectively hears noise.
+        input_audio_format=InputAudioFormat.PCM16,
+        input_audio_sampling_rate=8000,
+        # Outbound playback format is independent and already confirmed
+        # working (Vobiz accepts mu-law @ 8kHz for playAudio) — left as-is.
         output_audio_format=OutputAudioFormat.G711_ULAW,
         turn_detection=ServerVad(threshold=0.5, prefix_padding_ms=300, silence_duration_ms=500),
         tools=TOOL_DEFINITIONS,
@@ -123,8 +132,9 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
             session = _build_session(cfg, instructions)
             await rt.session.update(session=session)
             log.info(
-                "Azure VoiceLive session.update sent (voice=%s, in=%s, out=%s)",
-                cfg.get("voice"), session.input_audio_format, session.output_audio_format,
+                "Azure VoiceLive session.update sent (voice=%s, in=%s@%sHz, out=%s)",
+                cfg.get("voice"), session.input_audio_format,
+                session.input_audio_sampling_rate, session.output_audio_format,
             )
 
             async def telephony_to_azure():
