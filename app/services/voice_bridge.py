@@ -85,11 +85,19 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
         "callback_id": ctx.get("callback_id"),
         "campaign_row_id": ctx.get("campaign_row_id"),
         "checkpoint_seq": 0,
+        "audio_frames_out": 0,   # first-frame / total counter, for diagnostics
+        "audio_frames_in": 0,
         "stream_id": None,  # Vobiz streamId — required on every playAudio/clearAudio/checkpoint command
     }
     # Vobiz sends `start` (with streamId) right after the socket opens. We must
     # not send playAudio before we have it, so the greeting waits on this.
     stream_ready = asyncio.Event()
+    # Azure confirms session.update via a SESSION_UPDATED server event — sending
+    # response.create() before that confirmation arrives can generate a response
+    # against a not-yet-applied session (wrong/default voice, no audio modality),
+    # producing a transcript with ZERO audio bytes. The greeting must wait for
+    # this too, not just for Vobiz's stream to be ready.
+    session_ready = asyncio.Event()
     log.info("Media stream connected (%s, %s)", provider.name, meta["direction"])
 
     instructions = _compose_instructions(cfg["instructions"], meta["caller_phone"], ctx)
@@ -102,110 +110,175 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
         except Exception as exc:
             log.warning("Failed to send %s to Vobiz: %s", payload.get("event"), exc)
 
-    async with voicelive_connect(
-        endpoint=settings.azure_voicelive_endpoint,
-        credential=AzureKeyCredential(settings.azure_voicelive_api_key),
-        model=cfg["model"],
-    ) as rt:
-        await rt.session.update(session=_build_session(cfg, instructions))
+    try:
+        async with voicelive_connect(
+            endpoint=settings.azure_voicelive_endpoint,
+            credential=AzureKeyCredential(settings.azure_voicelive_api_key),
+            model=cfg["model"],
+        ) as rt:
+            log.info(
+                "Connected to Azure VoiceLive (model=%s, endpoint=%s)",
+                cfg["model"], settings.azure_voicelive_endpoint,
+            )
+            session = _build_session(cfg, instructions)
+            await rt.session.update(session=session)
+            log.info(
+                "Azure VoiceLive session.update sent (voice=%s, in=%s, out=%s)",
+                cfg.get("voice"), session.input_audio_format, session.output_audio_format,
+            )
 
-        async def telephony_to_azure():
-            try:
-                while True:
-                    raw = await ws.receive_text()
-                    msg = json.loads(raw)
-                    event = msg.get("event") or msg.get("type")
-                    if event in ("media", "audio"):
-                        payload = (msg.get("media") or {}).get("payload") or msg.get("audio")
-                        if payload:
-                            await rt.input_audio_buffer.append(audio=payload)
-                    elif event in ("start", "connected"):
-                        m = msg.get("start", {})
-                        meta["from_number"] = meta["from_number"] or m.get("from") or msg.get("from")
-                        meta["to_number"] = meta["to_number"] or m.get("to") or msg.get("to")
-                        meta["stream_id"] = m.get("streamId") or msg.get("streamId")
-                        if not meta["caller_phone"]:
-                            meta["caller_phone"] = meta["from_number"]
-                        stream_ready.set()
-                    elif event in ("stop", "disconnected"):
-                        break
-            except WebSocketDisconnect:
-                pass
-            finally:
-                # Vobiz doesn't send an inbound `stop` on hangup — the socket
-                # just closes. Either way, don't leave the responder waiting.
-                stream_ready.set()
+            async def telephony_to_azure():
+                try:
+                    while True:
+                        raw = await ws.receive_text()
+                        msg = json.loads(raw)
+                        event = msg.get("event") or msg.get("type")
+                        if event in ("media", "audio"):
+                            payload = (msg.get("media") or {}).get("payload") or msg.get("audio")
+                            if payload:
+                                meta["audio_frames_in"] += 1
+                                if meta["audio_frames_in"] == 1:
+                                    log.info("First inbound audio frame received from Vobiz")
+                                await rt.input_audio_buffer.append(audio=payload)
+                        elif event in ("start", "connected"):
+                            # Log the raw start payload once — if Vobiz's schema
+                            # ever differs from what we parse below, this is the
+                            # single fastest way to spot it.
+                            log.info("Vobiz '%s' event: %s", event, json.dumps(msg)[:800])
+                            m = msg.get("start", {})
+                            meta["from_number"] = meta["from_number"] or m.get("from") or msg.get("from")
+                            meta["to_number"] = meta["to_number"] or m.get("to") or msg.get("to")
+                            meta["stream_id"] = m.get("streamId") or msg.get("streamId")
+                            if not meta["stream_id"]:
+                                log.warning(
+                                    "No streamId found in '%s' event — outbound "
+                                    "playAudio will be silently dropped until this "
+                                    "is set. Check the raw payload logged above "
+                                    "against Vobiz's documented start-event schema.",
+                                    event,
+                                )
+                            if not meta["caller_phone"]:
+                                meta["caller_phone"] = meta["from_number"]
+                            stream_ready.set()
+                        elif event in ("stop", "disconnected"):
+                            break
+                except WebSocketDisconnect:
+                    pass
+                finally:
+                    # Vobiz doesn't send an inbound `stop` on hangup — the socket
+                    # just closes. Either way, don't leave the responder waiting.
+                    stream_ready.set()
 
-        async def azure_to_telephony():
-            await stream_ready.wait()
-            async for ev in rt:
-                t = ev.type
-                if t == ServerEventType.RESPONSE_AUDIO_DELTA:
-                    if not meta["stream_id"]:
-                        continue
-                    await _send({
-                        "event": "playAudio",
-                        "streamId": meta["stream_id"],
-                        "media": {
-                            "contentType": PLAYAUDIO_CONTENT_TYPE,
-                            "sampleRate": PLAYAUDIO_SAMPLE_RATE,
-                            "payload": _b64_payload(ev.delta),
-                        },
-                    })
+            async def azure_to_telephony():
+                await stream_ready.wait()
+                async for ev in rt:
+                    t = ev.type
 
-                elif t == ServerEventType.INPUT_AUDIO_BUFFER_SPEECH_STARTED:
-                    # Caller started talking over the agent — stop the model
-                    # generating more audio, and clear whatever's already
-                    # queued for playback on Vobiz's side.
-                    try:
-                        await rt.response.cancel()
-                    except Exception:
-                        pass  # nothing in-flight to cancel — fine, ignore
-                    if meta["stream_id"]:
-                        await _send({"event": "clearAudio", "streamId": meta["stream_id"]})
+                    if t == ServerEventType.SESSION_UPDATED:
+                        log.info("Azure session confirmed ready (session id=%s)",
+                                 getattr(getattr(ev, "session", None), "id", None))
+                        session_ready.set()
 
-                elif t == ServerEventType.RESPONSE_AUDIO_TRANSCRIPT_DONE:
-                    transcript.append({"role": "assistant", "text": ev.transcript})
-
-                elif t == ServerEventType.CONVERSATION_ITEM_INPUT_AUDIO_TRANSCRIPTION_COMPLETED:
-                    transcript.append({"role": "user", "text": ev.transcript})
-
-                elif t == ServerEventType.RESPONSE_FUNCTION_CALL_ARGUMENTS_DONE:
-                    args = json.loads(ev.arguments or "{}")
-                    result = await execute_tool(ev.name, args, ctx={
-                        "caller_phone": meta["caller_phone"],
-                        "language": meta["language"],
-                    })
-                    if result.get("transfer"):
-                        meta["transferred"] = True
-                        await _send({"event": "transfer", "number": result.get("transfer_number")})
-                    await rt.conversation.item.create(item={
-                        "type": "function_call_output", "call_id": ev.call_id,
-                        "output": json.dumps(result)})
-                    await rt.response.create()
-
-                elif t == ServerEventType.RESPONSE_DONE:
-                    # This utterance's audio has fully finished generating —
-                    # tell Vobiz so it can confirm once playback actually catches up.
-                    if meta["stream_id"]:
-                        meta["checkpoint_seq"] += 1
+                    elif t == ServerEventType.RESPONSE_AUDIO_DELTA:
+                        if not meta["stream_id"]:
+                            log.warning(
+                                "Got RESPONSE_AUDIO_DELTA from Azure but no Vobiz "
+                                "streamId yet — dropping this audio frame."
+                            )
+                            continue
+                        meta["audio_frames_out"] += 1
+                        if meta["audio_frames_out"] == 1:
+                            log.info(
+                                "First audio frame from Azure -> forwarding to "
+                                "Vobiz (stream_id=%s)", meta["stream_id"],
+                            )
                         await _send({
-                            "event": "checkpoint",
+                            "event": "playAudio",
                             "streamId": meta["stream_id"],
-                            "name": f"response-{meta['checkpoint_seq']}",
+                            "media": {
+                                "contentType": PLAYAUDIO_CONTENT_TYPE,
+                                "sampleRate": PLAYAUDIO_SAMPLE_RATE,
+                                "payload": _b64_payload(ev.delta),
+                            },
                         })
 
-                elif t == ServerEventType.ERROR:
-                    log.error("VoiceLive error: %s", getattr(ev, "error", None))
+                    elif t == ServerEventType.INPUT_AUDIO_BUFFER_SPEECH_STARTED:
+                        # Caller started talking over the agent — stop the model
+                        # generating more audio, and clear whatever's already
+                        # queued for playback on Vobiz's side.
+                        try:
+                            await rt.response.cancel()
+                        except Exception:
+                            pass  # nothing in-flight to cancel — fine, ignore
+                        if meta["stream_id"]:
+                            await _send({"event": "clearAudio", "streamId": meta["stream_id"]})
 
-        async def greet():
-            await stream_ready.wait()
-            await rt.response.create()
+                    elif t == ServerEventType.RESPONSE_AUDIO_TRANSCRIPT_DONE:
+                        transcript.append({"role": "assistant", "text": ev.transcript})
 
-        try:
-            await asyncio.gather(telephony_to_azure(), azure_to_telephony(), greet())
-        finally:
-            await _finalise(sb, meta, transcript)
+                    elif t == ServerEventType.CONVERSATION_ITEM_INPUT_AUDIO_TRANSCRIPTION_COMPLETED:
+                        transcript.append({"role": "user", "text": ev.transcript})
+
+                    elif t == ServerEventType.RESPONSE_FUNCTION_CALL_ARGUMENTS_DONE:
+                        args = json.loads(ev.arguments or "{}")
+                        result = await execute_tool(ev.name, args, ctx={
+                            "caller_phone": meta["caller_phone"],
+                            "language": meta["language"],
+                        })
+                        if result.get("transfer"):
+                            meta["transferred"] = True
+                            await _send({"event": "transfer", "number": result.get("transfer_number")})
+                        await rt.conversation.item.create(item={
+                            "type": "function_call_output", "call_id": ev.call_id,
+                            "output": json.dumps(result)})
+                        await rt.response.create()
+
+                    elif t == ServerEventType.RESPONSE_DONE:
+                        # This utterance's audio has fully finished generating —
+                        # tell Vobiz so it can confirm once playback actually catches up.
+                        if meta["stream_id"]:
+                            meta["checkpoint_seq"] += 1
+                            await _send({
+                                "event": "checkpoint",
+                                "streamId": meta["stream_id"],
+                                "name": f"response-{meta['checkpoint_seq']}",
+                            })
+                        if meta["audio_frames_out"] == 0:
+                            log.warning(
+                                "RESPONSE_DONE fired but zero audio frames were "
+                                "ever sent to Vobiz for this response — the model "
+                                "produced no audio (check modalities/voice config, "
+                                "or look for a preceding ERROR event)."
+                            )
+
+                    elif t == ServerEventType.ERROR:
+                        log.error("VoiceLive error: %s", getattr(ev, "error", None))
+
+            async def greet():
+                await stream_ready.wait()
+                await session_ready.wait()
+                log.info("Triggering greeting via response.create() (session confirmed applied)")
+                await rt.response.create()
+
+            try:
+                await asyncio.gather(telephony_to_azure(), azure_to_telephony(), greet())
+            finally:
+                log.info(
+                    "Call ended (direction=%s): %d inbound audio frames, %d outbound "
+                    "audio frames sent.", meta["direction"],
+                    meta["audio_frames_in"], meta["audio_frames_out"],
+                )
+                await _finalise(sb, meta, transcript)
+    except Exception:
+        log.exception(
+            "Azure VoiceLive session crashed for this call (direction=%s). "
+            "Because Vobiz's <Stream keepCallAlive=\"true\"> keeps the phone "
+            "call open regardless, this is the #1 cause of a call that "
+            "connects but is completely silent. Check the traceback above "
+            "for the real error (auth, endpoint, region, model deployment, "
+            "or SDK/enum mismatch).", meta.get("direction"),
+        )
+        raise
 
 
 async def _finalise(sb, meta, transcript):
