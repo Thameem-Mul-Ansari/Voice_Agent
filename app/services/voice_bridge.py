@@ -7,8 +7,8 @@ from fastapi import WebSocket, WebSocketDisconnect
 from azure.core.credentials import AzureKeyCredential
 from azure.ai.voicelive.aio import connect as voicelive_connect
 from azure.ai.voicelive.models import (
-    AzureStandardVoice, InputAudioFormat, Modality, OutputAudioFormat,
-    RequestSession, ServerEventType, ServerVad,
+    AzureStandardVoice, FunctionCallOutputItem, InputAudioFormat, Modality,
+    OutputAudioFormat, RequestSession, ServerEventType, ServerVad,
 )
 
 from app.config import settings
@@ -230,17 +230,23 @@ async def bridge(ws: WebSocket, provider, ctx_id: str | None = None):
                         transcript.append({"role": "user", "text": ev.transcript})
 
                     elif t == ServerEventType.RESPONSE_FUNCTION_CALL_ARGUMENTS_DONE:
-                        args = json.loads(ev.arguments or "{}")
-                        result = await execute_tool(ev.name, args, ctx={
-                            "caller_phone": meta["caller_phone"],
-                            "language": meta["language"],
-                        })
-                        if result.get("transfer"):
-                            meta["transferred"] = True
-                            await _send({"event": "transfer", "number": result.get("transfer_number")})
-                        await rt.conversation.item.create(item={
-                            "type": "function_call_output", "call_id": ev.call_id,
-                            "output": json.dumps(result)})
+                        try:
+                            args = json.loads(ev.arguments or "{}")
+                            result = await execute_tool(ev.name, args, ctx={
+                                "caller_phone": meta["caller_phone"],
+                                "language": meta["language"],
+                            })
+                            if result.get("transfer"):
+                                meta["transferred"] = True
+                                await _send({"event": "transfer", "number": result.get("transfer_number")})
+                        except Exception:
+                            log.exception("Tool call '%s' failed — telling the model instead of "
+                                          "crashing the call", ev.name)
+                            result = {"error": f"'{ev.name}' failed unexpectedly"}
+                        await rt.conversation.item.create(item=FunctionCallOutputItem(
+                            call_id=ev.call_id,
+                            output=json.dumps(result),
+                        ))
                         await rt.response.create()
 
                     elif t == ServerEventType.RESPONSE_DONE:
